@@ -162,6 +162,10 @@ const uiState = {};     // id -> { open, error, confirmingDelete, busy }
 // isn't left in history or a copied address bar.
 const manageTokens = {};
 let pendingFocusId = null;
+// The event a shared link (#event=<id>) points at: highlighted for as long as
+// the page is open, scrolled to once.
+let linkedEventId = null;
+let linkedEventPending = false;
 let firestore = null;
 let storageService = null;
 let functionsService = null;
@@ -246,6 +250,7 @@ function cardHTML(e){
       <div class="cal-links">
         <a href="${googleUrl}" target="_blank" rel="noopener noreferrer" aria-label="Add to Google Calendar" title="Add to Google Calendar">Google</a>
         <button type="button" data-action="ics" data-id="${e.id}" aria-label="Download calendar file (.ics)" title="Download for Apple Calendar, Outlook, and others">.ics</button>
+        <button type="button" data-action="share" data-id="${escapeHtml(e.id)}" aria-label="Share ${escapeHtml(e.title)}">Share</button>
       </div>
       ${manageTokens[e.id] ? `<button type="button" class="manage-btn" data-action="manage-toggle" data-id="${e.id}" aria-expanded="${!!ui.open}">Edit</button>` : ''}
     </div>`;
@@ -253,7 +258,7 @@ function cardHTML(e){
   const managePanel = ui.open && manageTokens[e.id] ? editPanelHTML(e, ui) : '';
 
   return `
-    <article class="card${ui.open ? ' managing' : ''}" id="event-${escapeHtml(e.id)}">
+    <article class="card${ui.open ? ' managing' : ''}${e.id === linkedEventId ? ' linked' : ''}" id="event-${escapeHtml(e.id)}" tabindex="-1">
       ${photoBlock}
       <div class="top-row">
         <div class="date-tab">
@@ -344,6 +349,8 @@ function renderEvents(){
     }
   }
 
+  if (boardLoaded && linkedEventPending) showLinkedEvent();
+
   // Filters and "0 / 0 / —" stats only add noise on an empty board.
   if (boardLoaded){
     chipsEl.hidden = upcomingAll.length === 0;
@@ -397,6 +404,7 @@ document.getElementById('event-grid').addEventListener('click', async (ev) => {
   if (action === 'show-all'){ activeFilter = 'All'; renderChips(); return renderEvents(); }
   if (action === 'rsvp') return handleRsvp(id);
   if (action === 'ics') return handleIcs(id);
+  if (action === 'share') return handleShare(id, btn);
   if (action === 'manage-toggle') return handleManageToggle(id);
   if (action === 'save-edit') return handleSaveEdit(id);
   if (action === 'cancel-event') return handleCancelPrompt(id);
@@ -425,6 +433,58 @@ async function handleIcs(id){
   const e = allEvents.find(x => x.id === id);
   if (!e) return;
   try{ downloadIcs(e); } catch(err){ console.error('ics download failed', err); }
+}
+
+// ---- links to one event ----
+// Built from the page's own address, never from location.hash, so a host's
+// private #manage link can't end up in something they share.
+function eventUrl(id){
+  return location.origin + location.pathname + '#event=' + encodeURIComponent(id);
+}
+async function handleShare(id, btn){
+  const e = allEvents.find(x => x.id === id);
+  if (!e) return;
+  const url = eventUrl(id);
+  // Phones get their own share menu; elsewhere, copying the link is more useful.
+  if (navigator.share && matchMedia('(pointer: coarse)').matches){
+    try{
+      await navigator.share({ title: e.title, text: `${e.title} · ${labelFor(e)}, ${e.time}`, url });
+      return;
+    } catch(err){
+      if (err && err.name === 'AbortError') return; // closed the menu
+    }
+  }
+  try{
+    await navigator.clipboard.writeText(url);
+    btn.textContent = 'Link copied';
+    btn.setAttribute('aria-label', 'Link copied');
+    setTimeout(() => { btn.textContent = 'Share'; btn.setAttribute('aria-label', 'Share ' + e.title); }, 2500);
+  } catch(err){
+    window.prompt('Copy this link:', url);
+  }
+}
+function showLinkedEvent(){
+  linkedEventPending = false;
+  const card = document.getElementById('event-' + linkedEventId);
+  if (card){
+    card.scrollIntoView({ behavior: 'instant', block: 'center' });
+    card.focus({ preventScroll: true });
+    return;
+  }
+  const known = allEvents.some(e => e.id === linkedEventId);
+  showManageBanner(known
+    ? 'That event has already happened. Here’s what’s coming up.'
+    : 'That event isn’t on the board anymore. Here’s what’s coming up.', true);
+  document.getElementById('board').scrollIntoView({ behavior: 'instant', block: 'start' });
+}
+function checkEventHash(){
+  const m = /^#event=(.+)$/.exec(location.hash);
+  if (!m) return;
+  try{ linkedEventId = decodeURIComponent(m[1]); } catch(e){ return; }
+  linkedEventPending = true;
+  activeFilter = 'All';
+  renderChips();
+  renderEvents();
 }
 
 function handleManageToggle(id){
@@ -793,6 +853,8 @@ async function checkManageHash(){
   }
 }
 checkManageHash();
+checkEventHash();
+window.addEventListener('hashchange', checkEventHash);
 window.addEventListener('hashchange', checkManageHash);
 
 const resendForm = document.getElementById('resend-form');
