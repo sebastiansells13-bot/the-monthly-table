@@ -1,6 +1,6 @@
 # The Monthly Table
 
-A community-run events calendar for Las Cruces, NM. Neighbors post monthly food distributions, care days, volunteer drives, community meals, and supply drives; anyone who opens the page can add one.
+A community-run events calendar for Las Cruces, NM. Neighbors post monthly food distributions, care days, volunteer drives, community meals, and supply drives; anyone who opens the page can send one in, and it goes on the board once the board admin approves it.
 
 It's an independent, community-maintained board — **not** an official page of, or endorsed by, 21st Century Care or Roadrunner Food Bank. It exists to point neighbors toward the kind of work those organizations do and to give people an easy way to organize grassroots events alongside it. See the "Why this board exists" section on the page itself for the exact wording — don't strengthen the affiliation language without both organizations' sign-off.
 
@@ -25,11 +25,13 @@ Each document (auto-generated id), collection `events`:
 | `photoAssetId` / `photoUrl` | string | optional, set when a host attaches a photo |
 | `createdAt` | number | `Date.now()` epoch ms |
 
-Events are **read-only from the browser.** `createEvent`, `updateEvent`, `cancelEvent`, and `adminRemoveEvent` in `functions/index.js` are the only way to write one. They validate every field server-side. Events posted before this change may still carry an `editCodeHash` field; nothing reads it any more.
+Events are **read-only from the browser.** Only `adminReviewEvent` in `functions/index.js` puts a host's words into one; `cancelEvent` and `adminRemoveEvent` delete them. The functions validate every field server-side. Events posted before this change may still carry an `editCodeHash` field; nothing reads it any more.
 
-### `eventOwners` and `rateLimits` (server-only)
+### `pendingEvents`, `eventOwners` and `rateLimits` (server-only)
 
-`eventOwners/{eventId}` holds `{ email, createdAt }`: the host's address, used to send and resend their edit link. `rateLimits/{sha256(key)}` holds `{ count, windowStart }` fixed-window counters (keys are hashed, so no raw IPs or emails are stored). `firestore.rules` has no rule for either collection, so no browser can read or write them. Only the Cloud Functions touch them.
+`pendingEvents/{eventId}` holds what's waiting for approval: `{ kind: 'new' | 'edit', rev, submittedAt, event }`, plus `photoUrl` and `photoAssetId` for a new event. Approving a new event moves it to `events` under the same id. Approving an edit copies it over the live listing. `rev` changes on every save, and an approval has to name the `rev` the admin was looking at, so a host can't swap the text after it's been read.
+
+`eventOwners/{eventId}` holds `{ email, createdAt }`: the host's address, used to send and resend their edit link. `rateLimits/{sha256(key)}` holds `{ count, windowStart }` fixed-window counters (keys are hashed, so no raw IPs or emails are stored). `firestore.rules` has no rule for any of the three, so no browser can read or write them. Only the Cloud Functions touch them.
 
 Each event also has an `events/{id}/rsvps/{visitorId}` subcollection — one doc per "I'm in" click, keyed by a random id the page stores in the visitor's `localStorage` (`mt_visitor_id`), so a person's RSVP is idempotent per browser with no login. The count shown on a card is the subcollection size, never a counter field (counters aren't safe under Firestore's last-writer-wins writes).
 
@@ -48,16 +50,17 @@ Signing up writes one of these via the "Get notified" form. Unsubscribing (a lin
 
 ## Features beyond the basic board
 
-- **Host self-service edit/cancel via emailed link.** Posting requires an email address. It's stored privately in `eventOwners`, never on the public event. `createEvent` emails the host a link like `…/the-monthly-table/#manage=<token>`. Opening it puts that event's card into edit mode, where the host can save changes or cancel the event. The token is HMAC-signed, the same pattern as the magic links in [aindaco1/pool](https://github.com/aindaco1/pool) (`worker/src/token.js`): it names one event, expires after 90 days, and is checked server-side on every save or cancel. Cancelling the event makes its links dead. The token lives in the URL fragment, so it never reaches GitHub Pages' servers or a `Referer` header. The page also strips it from the address bar once it's read. Hosts who lose the email can use **"Lost your edit link?"** on the host form, which re-sends links for that address's upcoming events. The response is the same whether or not the address has events, so the form can't be used to check who has posted.
+- **Approval before anything is public.** `createEvent` and `updateEvent` only write to `pendingEvents`. The board, the announcement email, and the daily reminder read `events`, so they only ever show approved text. Edits are held too, because otherwise someone could get a harmless event approved, rewrite it, and have the reminder send the new text to every subscriber. Until an edit is approved, the board keeps the old version. Cancelling needs no approval. `ADMIN_EMAIL` gets a message for each thing waiting (at most 20 a day; the panel always lists everything). Hosts are emailed when their event or edit is approved, but not when it's declined. Anything still waiting when its date passes is deleted overnight.
+- **Host self-service edit/cancel via emailed link.** Posting requires an email address. It's stored privately in `eventOwners`, never on the public event. `createEvent` emails the host a link (it works before and after approval) like `…/the-monthly-table/#manage=<token>`. Opening it puts that event's card into edit mode, where the host can send changes for approval or cancel the event. The token is HMAC-signed, the same pattern as the magic links in [aindaco1/pool](https://github.com/aindaco1/pool) (`worker/src/token.js`): it names one event, expires after 90 days, and is checked server-side on every save or cancel. Cancelling the event makes its links dead. The token lives in the URL fragment, so it never reaches GitHub Pages' servers or a `Referer` header. The page also strips it from the address bar once it's read. Hosts who lose the email can use **"Lost your edit link?"** on the host form, which re-sends links for that address's upcoming events. The response is the same whether or not the address has events, so the form can't be used to check who has posted.
 - **RSVP.** "I'm in" writes a doc to that event's `rsvps` subcollection.
 - **A link for each event.** The Share button on a card gives a link like `…/the-monthly-table/#event=<id>`. Phones open their own share menu; computers copy the link. Opening it scrolls to that event and outlines it, or says so if the event has passed or been removed. The preview shown in texts and on social media is still the board's own, because this page is one static file. The idea comes from the event pages in [aindaco1/dust-wave-microcinema](https://github.com/aindaco1/dust-wave-microcinema); no code was copied.
 - **Add to calendar.** A Google Calendar link and an `.ics` download per event. If a host didn't set start/end time, the calendar entry is all-day.
 - **Optional event photo.**
-- **Spam deterrence.** A hidden honeypot field (`website`) silently no-ops submissions from simple bots, and a 45-second per-browser cooldown throttles repeat posting from the page. Server-side, `createEvent` allows 5 posts per IP per hour and 10 per email per day. "Lost your edit link?" allows 3 requests per email per hour and 10 per IP per hour. Admin removal allows 30 attempts per IP per 10 minutes.
+- **Spam deterrence.** A hidden honeypot field (`website`) silently no-ops submissions from simple bots, and a 45-second per-browser cooldown throttles repeat posting from the page. Server-side, `createEvent` allows 5 posts per IP per hour and 10 per email per day. "Lost your edit link?" allows 3 requests per email per hour and 10 per IP per hour. An event can be edited 20 times a day. Admin requests are limited to 60 per IP per 10 minutes.
 - **Photos.** The form only accepts JPG, PNG, GIF, or WebP up to 8 MB (matching `storage.rules`) and says so before uploading. If an upload still fails, the event posts without the photo and the host is told.
 - **Old-listing cleanup.** The `pruneOldEvents` scheduled function runs nightly at 3am Mountain Time. It deletes events more than 60 days past their date, along with their `rsvps`, owner record, and photo, plus expired rate-limit counters.
-- **Email notifications.** A "Get notified" box signs a visitor up by email — no login, no confirmation click (no double opt-in yet; see Known limitations). Two Cloud Functions in `functions/` do the actual sending: `onNewEvent` emails everyone when a new event is posted, `dailyReminder` runs once a day and emails a digest of anything happening the next calendar day. Both use Resend. Unsubscribing is one click from a link in every email — no page visit or form required, though the link does land back on the site to confirm. See "Email notifications setup" below to actually turn this on.
-- **Board admin panel.** No visible link anywhere on purpose — open it by adding `#admin` to the page's URL (e.g. `https://sebastiansells13-bot.github.io/the-monthly-table/#admin`) and reloading if it doesn't pop up immediately. That gets you a passphrase-gated panel (the page compares a SHA-256 hash of what you type with `ADMIN_HASH`) listing every event, past included, with a one-click remove — no explanatory text in the popup itself; read this section instead. Closing the panel clears `#admin` from the URL so a plain reload afterward doesn't reopen it. **This is a UI convenience, not real access control** — see below; removing the visible link only cuts down on a casual visitor noticing the feature exists, it does nothing against anyone who reads the page source (the `#admin` trigger and the `admin-overlay` markup are both sitting right there) or opens dev tools. The current passphrase isn't written down here on purpose (this repo is public) — ask Sebastian, or change it yourself: compute a new SHA-256 hex digest (`printf '%s' 'your new phrase' | shasum -a 256`) and swap the `ADMIN_HASH` constant in **both** `docs/app.js` (unlocks the panel) and `functions/index.js` (checked again by `adminRemoveEvent` before anything is deleted), then redeploy functions.
+- **Email notifications.** A "Get notified" box signs a visitor up by email — no login, no confirmation click (no double opt-in yet; see Known limitations). Two Cloud Functions in `functions/` do the actual sending: `onNewEvent` emails everyone when a new event is approved, `dailyReminder` runs once a day and emails a digest of anything happening the next calendar day. Both use Resend. Unsubscribing is one click from a link in every email — no page visit or form required, though the link does land back on the site to confirm. See "Email notifications setup" below to actually turn this on.
+- **Board admin panel.** No visible link anywhere on purpose — open it by adding `#admin` to the page's URL (e.g. `https://sebastiansells13-bot.github.io/the-monthly-table/#admin`) and entering the passphrase. It lists what's waiting, with Approve and Decline (an edit shows only what changed), then every event on the board, past included, with a one-click remove. Hiding the link protects nothing; the Cloud Functions check the passphrase on every request. To change it, set the `ADMIN_PASSPHRASE` secret again and redeploy the functions.
 
 ## Security model, honestly
 
@@ -65,11 +68,11 @@ The app implements an "anyone can host, no login" design. Here's what does and d
 
 **Editing an event requires that event's emailed link, enforced server-side.** Event writes go only through Cloud Functions, and `firestore.rules` denies every browser write to `events`. Before `updateEvent` or `cancelEvent` touches anything, it verifies the link's HMAC signature and expiry against `MANAGE_LINK_SECRET`, which lives only in Firebase's secret storage. Nothing public can be used to forge a link: the old 4-digit edit code sat hashed in the public event document and could be brute-forced in under a second, but these tokens can't. The limits: **anyone holding a host's link can edit that listing** (don't forward the email), a link works for 90 days, and rotating `MANAGE_LINK_SECRET` is the only way to kill links for events that still exist. Rotating it kills every link at once; hosts can use "Lost your edit link?" to get new ones.
 
-**Posting still needs no account, and the email isn't verified before the event goes live.** Anyone can post with any address, including someone else's. The only consequence is that the owner of that address receives the edit link. The server-side rate limits (see Spam deterrence above) cap how fast that can happen, but there's no CAPTCHA. Per-IP limits can be spread across many IPs by someone determined.
+**Posting still needs no account, and the email isn't verified.** Anyone can send in an event with any address, including someone else's. Nothing goes public without approval, but the owner of that address receives the edit link. The server-side rate limits (see Spam deterrence above) cap how fast that can happen, but there's no CAPTCHA. Per-IP limits can be spread across many IPs by someone determined.
 
-**The admin passphrase is still weaker than the edit links.** `ADMIN_HASH` is public in `docs/app.js`, so a weak passphrase can be guessed offline. `adminRemoveEvent` does re-check it server-side and rate-limits attempts, so dev tools alone no longer let someone delete events. The admin panel's passphrase check that unlocks the panel still happens in the browser. Keep the passphrase long and random, and rotate it if you suspect it's been guessed.
+**The admin passphrase is the key to the mailing list.** Whoever has it can approve an event, which emails every subscriber. It lives only in Firebase's secret storage (`ADMIN_PASSPHRASE`) and is checked only by the functions. Earlier versions of this repo published its SHA-256 hash, so never reuse a passphrase from before that change: an old one can be guessed offline. Use a long random one from a password manager, because the per-IP attempt limit can be spread across many IPs.
 
-**Photos and RSVPs are still open.** `storage.rules` lets anyone upload to `event-photos/`, capped at 8 MiB and limited to `image/jpeg|png|gif|webp`. SVG is deliberately excluded because it can carry an embedded `<script>`. `createEvent` only accepts a `photoUrl` from this project's own bucket. `events/*/rsvps` is openly writable, since RSVP counts are low-stakes. A CSP is set via `<meta>` (`script-src 'self' https://www.gstatic.com`, no `unsafe-inline`), which is why the script lives in `docs/app.js` rather than inline. The public `firebaseConfig` is *meant* to be public: Firebase's security model is the rules and functions, not a hidden key.
+**Photos and RSVPs are still open.** `storage.rules` lets anyone upload a new file to `event-photos/` (never overwrite an existing one), capped at 8 MiB and limited to `image/jpeg|png|gif|webp`. SVG is deliberately excluded because it can carry an embedded `<script>`. `createEvent` only accepts a `photoUrl` from this project's own bucket, and refuses a photo another event already uses. `events/*/rsvps` is openly writable, since RSVP counts are low-stakes. A CSP is set via `<meta>` (`script-src 'self' https://www.gstatic.com`, no `unsafe-inline`), which is why the script lives in `docs/app.js` rather than inline. The public `firebaseConfig` is *meant* to be public: Firebase's security model is the rules and functions, not a hidden key.
 
 **`subscribers` is the one collection that's deliberately *not* openly readable.** Unlike `events`, email addresses are real PII and were never meant to be public. `firestore.rules` allows `get` (fetch one document you already have the id for) but not `list` (enumerate/query the whole collection) — since the document id is an effectively-unguessable UUID chosen by the signing-up client, this is the same "secret link" pattern Firestore's own docs recommend, not security through obscurity on top of an otherwise-open collection. A subscriber's email is only ever readable by someone holding their own token (i.e. the subscriber themselves, via their unsubscribe link) or by the Cloud Functions' Admin SDK access, which bypasses rules entirely and runs only on Google's infrastructure under this project.
 
@@ -86,6 +89,8 @@ The app implements an "anyone can host, no login" design. Here's what does and d
 ## Cloud Functions setup (posting, edit links, and notifications)
 
 **Posting an event now depends on the Cloud Functions**, and so do edit links and admin removal. Until the steps below are done and the functions are deployed, the "Add to the board" form will fail with "Couldn't post that". Deploy the functions and the updated `firestore.rules` **together, before or at the same time as** the site change reaches `master`. Deploy order matters: the new rules block the old page's direct writes, and the new page needs the functions.
+
+> **Upgrading a board that's already live?** You only need the two secrets in step 9, then step 10. Until the functions are deployed, new events from the updated page still post straight to the board, and the admin panel can't unlock.
 
 The notification signup form and `subscribers` collection work without the functions. One-time steps:
 
@@ -111,15 +116,26 @@ The notification signup form and `subscribers` collection work without the funct
    npx firebase-tools functions:secrets:set MANAGE_LINK_SECRET
    ```
    Changing this later invalidates every edit link already sent.
-9. **Deploy the functions and the rules:**
+9. **Set the admin passphrase and where approval emails go.** For the passphrase, generate a new one and save it in a password manager:
+   ```bash
+   openssl rand -base64 24
+   ```
+   ```bash
+   npx firebase-tools functions:secrets:set ADMIN_PASSPHRASE
+   ```
+   Then the address that should hear about events waiting for approval:
+   ```bash
+   npx firebase-tools functions:secrets:set ADMIN_EMAIL
+   ```
+10. **Deploy the functions and the rules:**
    ```bash
    cd functions && npm install && cd ..
    npx firebase-tools deploy --only functions,firestore:rules
    ```
 
-To try the functions locally first, put fake values for both secrets in `functions/.secret.local` (gitignored) and run the emulators. They need Java: `brew install openjdk`.
+To try the functions locally first, put fake values for all four secrets in `functions/.secret.local` (gitignored) and run the emulators. They need Java: `brew install openjdk`.
 
-After that, posting works, hosts get their edit link by email, `onNewEvent` fires automatically the next time someone posts an event, and `dailyReminder` starts running once a day at 2pm Mountain Time. To confirm it's working without waiting for a real event, use the Firebase console's Cloud Functions logs (or `npx firebase-tools functions:log`), or manually add a test document to `events` via the Firestore console and watch for the email.
+After that, posting works, hosts get their edit link by email, `onNewEvent` fires automatically the next time you approve an event, and `dailyReminder` starts running once a day at 2pm Mountain Time. To confirm it's working without waiting for a real event, use the Firebase console's Cloud Functions logs (or `npx firebase-tools functions:log`), or manually add a test document to `events` via the Firestore console and watch for the email.
 
 ## Updating the live site
 

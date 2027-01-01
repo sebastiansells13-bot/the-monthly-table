@@ -6,8 +6,9 @@ service cloud.firestore {
     match /events/{eventId} {
       // Anyone can read the board. Nobody can write it directly from a
       // browser: creating, editing, and cancelling all go through the Cloud
-      // Functions in functions/index.js, which validate the event and check
-      // the host's emailed manage link (or the admin passphrase) server-side.
+      // Functions in functions/index.js, which validate the event, check the
+      // host's emailed manage link (or the admin passphrase) server-side, and
+      // hold anything a host writes until the admin approves it.
       // The Admin SDK those functions use bypasses these rules.
       allow read: if true;
       allow write: if false;
@@ -21,7 +22,8 @@ service cloud.firestore {
       }
     }
 
-    // eventOwners (each event's host email) and rateLimits are server-only.
+    // pendingEvents (waiting for approval), eventOwners (each event's host
+    // email) and rateLimits are server-only.
     // Firestore denies anything without a matching rule, so they have none.
 
     match /subscribers/{token} {
