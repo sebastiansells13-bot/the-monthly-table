@@ -379,6 +379,18 @@
   .admin-row{display:flex; align-items:flex-start; justify-content:space-between; gap:12px; padding:11px 0; border-bottom:1px solid var(--line); font-size:13.5px;}
   .admin-row:last-child{border-bottom:none;}
   .admin-row .meta{color:var(--ink-soft); font-size:12px; margin-top:2px;}
+  .admin-panel h4{font-size:15px; margin:18px 0 4px;}
+  .pending-list{list-style:none; margin:0; padding:0;}
+  .pending-row{padding:13px 0; border-bottom:1px solid var(--line); font-size:13.5px;}
+  .pending-row .meta{color:var(--ink-soft); font-size:12px; overflow-wrap:anywhere;}
+  .pending-row img{display:block; max-width:100%; max-height:180px; margin:8px 0;}
+  .pending-row dl{margin:8px 0 10px;}
+  .pending-row dl div{display:flex; gap:10px; padding:2px 0;}
+  .pending-row dt{flex:none; width:84px; color:var(--ink-soft);}
+  .pending-row dd{margin:0; min-width:0; overflow-wrap:anywhere; white-space:pre-line;}
+  .pending-row del{color:var(--ink-soft);}
+  .pending-row ins{text-decoration:none; font-weight:700;}
+  .waiting-note{margin:0 0 10px; font-size:13px; font-weight:700; color:var(--ink-soft);}
   .admin-remove{
     flex:none; font-size:12px; font-weight:700; color:var(--chile-ink); background:none;
     border:1px solid var(--line-strong); border-radius:2px; padding:5px 10px; cursor:pointer;
@@ -523,7 +535,7 @@
         <div class="host-intro">
           <p class="eyebrow">Host one</p>
           <h2>Put your event on the table.</h2>
-          <p>Anyone can post — no account needed. It shows up on the board for the whole neighborhood as soon as you submit.</p>
+          <p>Anyone can post — no account needed. We look it over, then it goes up on the board for the whole neighborhood.</p>
           <ul>
             <li>Pick a date, time, and a place people can actually find.</li>
             <li>Say how many hands you need, if any.</li>
@@ -619,10 +631,10 @@
             <input id="f-website" name="website" type="text" tabindex="-1" autocomplete="off">
           </div>
           <div class="form-actions">
-            <button type="submit" class="btn" id="submit-btn">Add to the board</button>
+            <button type="submit" class="btn" id="submit-btn">Send for approval</button>
             <span class="form-status" id="form-status" role="status"></span>
           </div>
-          <p class="form-note">Posted events are visible to everyone who opens this page — please don't include anything private.</p>
+          <p class="form-note">We look over every event before it goes on the board, where everyone can see it — please don't include anything private.</p>
         </form>
       </div>
     </div>

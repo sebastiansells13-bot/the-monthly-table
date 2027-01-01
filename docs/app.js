@@ -31,7 +31,6 @@ const CATS = {
 };
 const CAT_LIST = Object.keys(CATS);
 const MONTHS = ['JAN','FEB','MAR','APR','MAY','JUN','JUL','AUG','SEP','OCT','NOV','DEC'];
-const ADMIN_HASH = '5f4f6fab154b4e5fe5789d4fd8aebdf94c1f75926e0c7b4335bd05e7f72e2b35';
 const SUBMIT_COOLDOWN_MS = 45000;
 // Must match storage.rules.
 const PHOTO_TYPES = ['image/jpeg','image/png','image/gif','image/webp'];
@@ -52,11 +51,6 @@ function escapeHtml(s){
 }
 function slugify(s){
   return String(s || 'event').toLowerCase().replace(/[^a-z0-9]+/g,'-').replace(/(^-|-$)/g,'').slice(0,40) || 'event';
-}
-async function sha256Hex(text){
-  const enc = new TextEncoder().encode(String(text));
-  const buf = await crypto.subtle.digest('SHA-256', enc);
-  return Array.from(new Uint8Array(buf)).map(b => b.toString(16).padStart(2,'0')).join('');
 }
 function getVisitorId(){
   try{
@@ -164,6 +158,9 @@ const uiState = {};     // id -> { open, error, confirmingDelete, busy }
 // their emailed link. Kept in memory only (and stripped from the URL), so it
 // isn't left in history or a copied address bar.
 const manageTokens = {};
+// id -> the version of one of those events that's still waiting for approval.
+// Only this host's page has it: the board itself never loads pending events.
+const ownPending = {};
 let pendingFocusId = null;
 // The event a shared link (#event=<id>) points at: highlighted for as long as
 // the page is open, scrolled to once.
@@ -174,6 +171,7 @@ let storageService = null;
 let functionsService = null;
 let adminUnlocked = false;
 let adminPassphrase = '';
+let adminPending = [];
 
 function callFn(name, data){
   if (!functionsService) return Promise.reject(new Error('functions unavailable'));
@@ -186,9 +184,22 @@ function callFn(name, data){
 function friendlyError(err, fallback){
   const code = err && err.code ? String(err.code).replace(/^functions\//, '') : '';
   const msg = err && err.message ? String(err.message) : '';
-  if (['invalid-argument','permission-denied','not-found','resource-exhausted'].includes(code) && msg && !/^[A-Z_]+$/.test(msg)) return msg;
+  if (['invalid-argument','permission-denied','not-found','resource-exhausted','failed-precondition'].includes(code) && msg && !/^[A-Z_]+$/.test(msg)) return msg;
   return fallback;
 }
+
+const REVIEW_FIELDS = [
+  ['title', 'Event name'], ['category', 'Category'], ['date', 'Date'], ['time', 'Time'],
+  ['startTime', 'Start'], ['endTime', 'End'], ['location', 'Location'], ['hostName', 'Host'],
+  ['hostContact', 'Contact'], ['description', 'Description'], ['volunteersNeeded', 'Volunteers']
+];
+function shownValue(v){ return String(v == null || v === 0 ? '' : v); }
+
+// What a host is editing: their unapproved version if there is one.
+function hostVersion(id){
+  return ownPending[id] || allEvents.find(x => x.id === id);
+}
+function onBoard(id){ return allEvents.some(e => e.id === id); }
 
 function vol0(e){ return Number(e.volunteersNeeded) || 0; }
 // "9:00" vs "10:00" don't sort as strings, so prefer the HH:MM start time
@@ -196,12 +207,12 @@ function vol0(e){ return Number(e.volunteersNeeded) || 0; }
 function sortKey(e){ return (e.date || '') + ' ' + (e.startTime || e.time || ''); }
 function labelFor(e){ return MONTHS[parseISO(e.date).getMonth()] + ' ' + parseISO(e.date).getDate(); }
 
-function editPanelHTML(e, ui){
-  const id = e.id;
+function editPanelHTML(id, ui){
+  const e = hostVersion(id);
   if (ui.confirmingDelete){
     return `
       <div class="manage-panel">
-        <span class="manage-err">${escapeHtml(ui.error || "Remove this listing for everyone? This can't be undone.")}</span>
+        <span class="manage-err">${escapeHtml(ui.error || (onBoard(id) ? "Remove this listing for everyone? This can't be undone." : "Withdraw this event? This can't be undone."))}</span>
         <div class="manage-actions">
           <button type="button" class="btn danger" data-action="confirm-cancel" data-id="${id}" ${ui.busy ? 'disabled' : ''}>${ui.busy ? 'Removing…' : 'Yes, remove it'}</button>
           <button type="button" class="btn subtle" data-action="deny-cancel" data-id="${id}">No, keep it</button>
@@ -246,7 +257,10 @@ function cardHTML(e){
   const googleUrl = buildGoogleCalUrl(e);
   const photoBlock = e.photoUrl ? `<img class="card-photo" src="${escapeHtml(e.photoUrl)}" alt="Photo or flyer for ${escapeHtml(e.title)}" loading="lazy">` : '';
 
-  const actionRow = `
+  const editBtn = manageTokens[e.id] ? `<button type="button" class="manage-btn" data-action="manage-toggle" data-id="${e.id}" aria-expanded="${!!ui.open}">Edit</button>` : '';
+  const waiting = ownPending[e.id] ? `<p class="waiting-note">${e.pending ? 'Waiting for approval. Only you can see this.' : 'Your changes are waiting for approval. Neighbors still see the version below.'}</p>` : '';
+
+  const actionRow = e.pending ? `<div class="action-row">${editBtn}</div>` : `
     <div class="action-row">
       <button type="button" class="rsvp-btn ${rc.isIn ? 'in' : ''}" data-action="rsvp" data-id="${e.id}" aria-pressed="${rc.isIn}" aria-describedby="rsvp-count-${escapeHtml(e.id)}">${rc.isIn ? '✓ You\u2019re in' : '🙋 I\u2019m in'}</button>
       <span class="rsvp-count" id="rsvp-count-${escapeHtml(e.id)}">${rc.error ? escapeHtml(rc.error) : rc.failed ? '' : (rc.loaded ? rc.count : '…') + ' going'}</span>
@@ -255,13 +269,14 @@ function cardHTML(e){
         <button type="button" data-action="ics" data-id="${e.id}" aria-label="Download calendar file (.ics)" title="Download for Apple Calendar, Outlook, and others">.ics</button>
         <button type="button" data-action="share" data-id="${escapeHtml(e.id)}" aria-label="Share ${escapeHtml(e.title)}">Share</button>
       </div>
-      ${manageTokens[e.id] ? `<button type="button" class="manage-btn" data-action="manage-toggle" data-id="${e.id}" aria-expanded="${!!ui.open}">Edit</button>` : ''}
+      ${editBtn}
     </div>`;
 
-  const managePanel = ui.open && manageTokens[e.id] ? editPanelHTML(e, ui) : '';
+  const managePanel = ui.open && manageTokens[e.id] ? editPanelHTML(e.id, ui) : '';
 
   return `
     <article class="card${ui.open ? ' managing' : ''}${e.id === linkedEventId ? ' linked' : ''}" id="event-${escapeHtml(e.id)}" tabindex="-1">
+      ${waiting}
       ${photoBlock}
       <div class="top-row">
         <div class="date-tab">
@@ -325,16 +340,19 @@ function renderEvents(){
     .filter(e => e.date >= today)
     .sort((a,b) => sortKey(a).localeCompare(sortKey(b)));
   const upcomingAll = upcoming;
+  // This host's own events that aren't on the board yet, so they can edit them.
+  const waiting = Object.values(ownPending).filter(e => e.date >= today && !onBoard(e.id)).map(e => ({ ...e, pending: true }));
+  upcoming = [...waiting, ...upcoming];
   if (activeFilter !== 'All') upcoming = upcoming.filter(e => e.category === activeFilter);
 
   const inputs = snapshotInputs(grid);
   if (!boardLoaded){
     // keep the "Loading…" / error placeholder until the first snapshot lands
-  } else if (upcomingAll.length === 0){
+  } else if (upcomingAll.length + waiting.length === 0){
     grid.innerHTML = `
       <div class="empty-state">
         <h3>Nothing on the board right now.</h3>
-        <p>Have something in mind — a pantry, a meal, a care day? Post it and neighbors will see it here.</p>
+        <p>Have something in mind — a pantry, a meal, a care day? Send it in, and neighbors will see it here once it’s approved.</p>
         <div class="ctas">
           <a class="btn" href="#host">Host an event</a>
           <a class="btn ghost" href="#notify">Email me when one's posted</a>
@@ -351,7 +369,7 @@ function renderEvents(){
       catch(err){ console.error('card render failed, skipping', e && e.id, err); return ''; }
     }).join('');
     restoreInputs(grid, inputs);
-    upcoming.forEach(e => ensureRsvpLoaded(e.id));
+    upcoming.forEach(e => { if (!e.pending) ensureRsvpLoaded(e.id); });
     if (pendingFocusId){
       const card = document.getElementById('event-' + pendingFocusId);
       if (card){
@@ -515,7 +533,7 @@ function handleManageToggle(id){
 }
 
 async function handleSaveEdit(id){
-  const e = allEvents.find(x => x.id === id);
+  const e = hostVersion(id);
   if (!e || !manageTokens[id]) return;
   const g = field => { const el = document.getElementById(`edit-${field}-${id}`); return el ? el.value : ''; };
   const updated = {
@@ -544,7 +562,8 @@ async function handleSaveEdit(id){
   try{
     await callFn('updateEvent', { token: manageTokens[id], event: updated });
     uiState[id] = { open: false, error: null };
-    showManageBanner('Saved — your changes are live.');
+    ownPending[id] = { ...e, ...updated, id };
+    showManageBanner('Saved. Your changes will show on the board once they’re approved.');
   } catch(err){
     console.error('save failed', err);
     uiState[id] = { ...uiState[id], busy: false, error: friendlyError(err, "Couldn't save — please try again.") };
@@ -568,8 +587,10 @@ async function handleConfirmCancel(id){
     await callFn('cancelEvent', { token: manageTokens[id] });
     delete uiState[id];
     delete manageTokens[id];
+    delete ownPending[id];
+    const wasLive = onBoard(id);
     allEvents = allEvents.filter(e => e.id !== id);
-    showManageBanner('Your event was removed from the board.');
+    showManageBanner(wasLive ? 'Your event was removed from the board.' : 'Your event was withdrawn.');
   } catch(err){
     console.error('cancel failed', err);
     uiState[id] = { ...uiState[id], busy: false, error: friendlyError(err, "Couldn't remove it — please try again.") };
@@ -609,6 +630,11 @@ if (!firestore){
   onSnapshot(eventsQuery,
     snap => {
       allEvents = snap.docs.map(d => ({ id: d.id, ...d.data() }));
+      // Approved while the host had the page open: nothing is waiting any more.
+      for (const e of allEvents){
+        const mine = ownPending[e.id];
+        if (mine && REVIEW_FIELDS.every(([k]) => shownValue(mine[k]) === shownValue(e[k]))) delete ownPending[e.id];
+      }
       boardLoaded = true;
       document.getElementById('event-grid').setAttribute('aria-busy', 'false');
       renderEvents();
@@ -668,7 +694,7 @@ form.addEventListener('submit', async (ev) => {
   // honeypot — bots that fill every field get a fake success, no write
   if ((fd.get('website') || '').toString().trim()){
     form.reset();
-    statusEl.textContent = 'Posted! Check your email for a link to edit or cancel it.';
+    statusEl.textContent = 'Sent! Check your email for a link to edit or cancel it.';
     statusEl.className = 'form-status ok';
     return;
   }
@@ -737,7 +763,7 @@ form.addEventListener('submit', async (ev) => {
 
   const submitBtn = document.getElementById('submit-btn');
   submitBtn.disabled = true;
-  statusEl.textContent = 'Posting…';
+  statusEl.textContent = 'Sending…';
   statusEl.className = 'form-status';
   try{
     const photo = fd.get('photo');
@@ -759,17 +785,17 @@ form.addEventListener('submit', async (ev) => {
     try{ localStorage.setItem('mt_last_submit', String(Date.now())); } catch(e){}
     updateDescCount();
     timeEdited = false;
-    const photoNote = photoFailed ? ' (The photo didn’t upload, so it was posted without one.)' : '';
+    const photoNote = photoFailed ? ' (The photo didn’t upload, so it was sent without one.)' : '';
     if (result && result.emailSent === false){
-      statusEl.textContent = 'Posted — but we couldn’t send your edit link. Use “Lost your edit link?” to try again.' + photoNote;
+      statusEl.textContent = 'Sent for approval — but we couldn’t email your edit link. Use “Lost your edit link?” to try again.' + photoNote;
       statusEl.className = 'form-status err';
     } else {
-      statusEl.textContent = `Posted! Check ${email} for a link to edit or cancel it.` + photoNote;
+      statusEl.textContent = `Sent! It’ll show on the board once it’s approved. Check ${email} for a link to edit or cancel it.` + photoNote;
       statusEl.className = 'form-status ok';
     }
   } catch(e){
     console.error('submit failed', e);
-    statusEl.textContent = friendlyError(e, 'Couldn’t post that — please try again.');
+    statusEl.textContent = friendlyError(e, 'Couldn’t send that — please try again.');
     statusEl.className = 'form-status err';
   } finally{
     submitBtn.disabled = false;
@@ -863,11 +889,12 @@ async function checkManageHash(){
   showManageBanner('Checking your edit link…');
   document.getElementById('board').scrollIntoView({ behavior: 'instant', block: 'start' });
   try{
-    const { eventId } = await callFn('getManageAccess', { token });
+    const { eventId, pending } = await callFn('getManageAccess', { token });
     manageTokens[eventId] = token;
+    if (pending) ownPending[eventId] = { ...pending, id: eventId };
     uiState[eventId] = { open: true, error: null };
     pendingFocusId = eventId;
-    const known = allEvents.find(e => e.id === eventId);
+    const known = hostVersion(eventId);
     if (known && known.date < todayISO()){
       showManageBanner('That event’s date has passed, so it’s no longer on the board.', true);
       pendingFocusId = null;
@@ -902,7 +929,7 @@ resendForm.addEventListener('submit', async (ev) => {
   try{
     await callFn('resendManageLinks', { email });
     resendForm.reset();
-    resendStatus.textContent = 'If that email has upcoming events on the board, a new link is on its way.';
+    resendStatus.textContent = 'If that email has upcoming events, a new link is on its way.';
     resendStatus.className = 'form-status ok';
   } catch(err){
     console.error('resend failed', err);
@@ -915,9 +942,8 @@ resendForm.addEventListener('submit', async (ev) => {
 
 // ---- admin panel ----
 // No visible control for this on purpose -- opened only by visiting the page
-// with #admin in the URL (e.g. bookmark the-monthly-table/#admin). This is
-// still just UI-level friction, not access control (see README) -- it only
-// cuts down on a casual visitor stumbling onto it, nothing more.
+// with #admin in the URL (e.g. bookmark the-monthly-table/#admin). Hiding it
+// protects nothing; the Cloud Functions check the passphrase on every request.
 const adminOverlay = document.getElementById('admin-overlay');
 document.getElementById('admin-close').addEventListener('click', closeAdmin);
 adminOverlay.addEventListener('click', ev => { if (ev.target === adminOverlay) closeAdmin(); });
@@ -930,6 +956,8 @@ function checkAdminHash(){
   adminOverlay.hidden = false;
   const pass = document.getElementById('admin-pass');
   if (!adminUnlocked && pass) pass.focus();
+  // Reopened after a while: someone may have sent something in since.
+  if (adminUnlocked) loadPending().catch(showAdminError);
 }
 document.addEventListener('keydown', ev => {
   if (ev.key === 'Escape' && !adminOverlay.hidden) closeAdmin();
@@ -941,39 +969,114 @@ document.getElementById('admin-gate').addEventListener('submit', async (ev) => {
   ev.preventDefault();
   const val = document.getElementById('admin-pass').value;
   const errEl = document.getElementById('admin-error');
-  let hash;
-  try{ hash = await sha256Hex(val); }
-  catch(e){ errEl.textContent = "Admin unlock isn't available in this browser."; return; }
-  if (hash === ADMIN_HASH){
+  const btn = document.getElementById('admin-unlock');
+  errEl.textContent = '';
+  btn.disabled = true;
+  // The passphrase rides along with every admin request; the server is the
+  // only thing that checks it, so there's nothing here to unlock by hand.
+  adminPassphrase = val;
+  try{
+    await loadPending();
     adminUnlocked = true;
-    // Removal is checked again server-side (adminRemoveEvent), so the
-    // passphrase itself rides along with each remove request.
-    adminPassphrase = val;
-    errEl.textContent = '';
     document.getElementById('admin-gate').hidden = true;
     document.getElementById('admin-list').hidden = false;
     renderAdminList();
-  } else {
-    errEl.textContent = "That passphrase doesn't match.";
+    focusAdminHeading();
+  } catch(err){
+    console.error('admin unlock failed', err);
+    adminPassphrase = '';
+    errEl.textContent = friendlyError(err, 'Couldn’t check that — try again.');
+  } finally{
+    btn.disabled = false;
   }
 });
+
+async function loadPending(){
+  const { pending } = await callFn('adminListPending', { passphrase: adminPassphrase });
+  adminPending = pending;
+  if (adminUnlocked) renderAdminList();
+}
+function showAdminError(err){
+  console.error('admin action failed', err);
+  document.getElementById('admin-remove-error').textContent = friendlyError(err, 'That didn’t work — try again.');
+}
+function focusAdminHeading(){
+  const h = document.getElementById('admin-pending-title');
+  if (h) h.focus();
+}
+
+function pendingRowHTML(p){
+  const e = p.event;
+  const live = p.kind === 'edit' ? allEvents.find(x => x.id === p.id) : null;
+  const shown = shownValue;
+  // For an edit, only what changed; for a new event, everything filled in.
+  const rows = REVIEW_FIELDS
+    .filter(([k]) => live ? shown(live[k]) !== shown(e[k]) : k !== 'title' && shown(e[k]))
+    .map(([k, label]) => `<div><dt>${label}</dt><dd>${live ? `<del>${escapeHtml(shown(live[k])) || '(blank)'}</del> <ins>${escapeHtml(shown(e[k])) || '(blank)'}</ins>` : escapeHtml(shown(e[k]))}</dd></div>`)
+    .join('');
+  return `
+    <li class="pending-row">
+      <div><strong>${escapeHtml(live ? live.title : e.title)}</strong> <span class="meta">${p.kind === 'edit' ? 'Edit' : 'New event'}${p.hostEmail ? ' from ' + escapeHtml(p.hostEmail) : ''}</span></div>
+      ${p.photoUrl ? `<img src="${escapeHtml(p.photoUrl)}" alt="Photo sent with ${escapeHtml(e.title)}">` : ''}
+      <dl>${rows || '<div><dd>Nothing changed.</dd></div>'}</dl>
+      <div class="manage-actions">
+        <button type="button" class="btn" data-review="approve" data-id="${escapeHtml(p.id)}" aria-label="Approve ${escapeHtml(e.title)}" ${p.busy ? 'disabled' : ''}>${p.busy === 'approve' ? 'Approving…' : 'Approve'}</button>
+        <button type="button" class="btn subtle" data-review="decline" data-id="${escapeHtml(p.id)}" aria-label="Decline ${escapeHtml(e.title)}" ${p.busy ? 'disabled' : ''}>${p.busy === 'decline' ? 'Declining…' : 'Decline'}</button>
+      </div>
+    </li>`;
+}
+async function handleReview(id, approve){
+  const p = adminPending.find(x => x.id === id);
+  if (!p || p.busy) return;
+  const errEl = document.getElementById('admin-remove-error');
+  errEl.textContent = '';
+  p.busy = approve ? 'approve' : 'decline';
+  renderAdminList();
+  try{
+    const res = await callFn('adminReviewEvent', { passphrase: adminPassphrase, eventId: id, rev: p.rev, approve });
+    adminPending = adminPending.filter(x => x.id !== id);
+    if (res && res.emailSent === false) errEl.textContent = 'Approved, but the email telling the host didn’t send.';
+  } catch(err){
+    showAdminError(err);
+    p.busy = null;
+    // Most likely the host changed or cancelled it: show what's there now.
+    await loadPending().catch(() => {});
+  }
+  renderAdminList();
+  focusAdminHeading();
+}
 
 function renderAdminList(){
   const el = document.getElementById('admin-list');
   if (!el) return;
+  // The board updating behind the panel rebuilds this list; keep keyboard focus.
+  const active = el.contains(document.activeElement) ? document.activeElement : null;
+  const focused = active && { id: active.id, review: active.dataset.review, event: active.dataset.id || active.dataset.adminRemove };
   const sorted = [...allEvents].sort((a,b) => b.date.localeCompare(a.date));
-  if (sorted.length === 0){
-    el.innerHTML = '<p class="form-note">No listings yet.</p>';
-    return;
-  }
-  el.innerHTML = sorted.map(e => `
+  const waiting = adminPending.length
+    ? `<ul class="pending-list">${adminPending.map(pendingRowHTML).join('')}</ul>`
+    : '<p class="form-note">Nothing is waiting.</p>';
+  const listed = sorted.length === 0 ? '<p class="form-note">No listings yet.</p>' : sorted.map(e => `
     <div class="admin-row">
       <div>
         <div><strong>${escapeHtml(e.title)}</strong></div>
         <div class="meta">${escapeHtml(e.date)} · ${escapeHtml(e.category || '')} · hosted by ${escapeHtml(e.hostName || '—')}${e.hostContact ? ' · ' + escapeHtml(e.hostContact) : ''}</div>
       </div>
-      <button type="button" class="admin-remove" data-admin-remove="${e.id}">Remove</button>
+      <button type="button" class="admin-remove" data-admin-remove="${e.id}" aria-label="Remove ${escapeHtml(e.title)}">Remove</button>
     </div>`).join('');
+  el.innerHTML = `
+    <h4 id="admin-pending-title" tabindex="-1">Waiting for approval (${adminPending.length})</h4>
+    ${waiting}
+    <h4>On the board</h4>
+    ${listed}`;
+  if (focused){
+    const again = focused.id ? document.getElementById(focused.id) : [...el.querySelectorAll('button')].find(b =>
+      b.dataset.review === focused.review && (b.dataset.id || b.dataset.adminRemove) === focused.event);
+    if (again) again.focus({ preventScroll: true });
+  }
+  el.querySelectorAll('[data-review]').forEach(b => {
+    b.addEventListener('click', () => handleReview(b.dataset.id, b.dataset.review === 'approve'));
+  });
   el.querySelectorAll('[data-admin-remove]').forEach(b => {
     b.addEventListener('click', async () => {
       const id = b.dataset.adminRemove;
