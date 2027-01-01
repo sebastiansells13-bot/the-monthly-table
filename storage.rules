@@ -12,7 +12,9 @@ service firebase.storage {
     // directly, which would run that script in the Storage origin.
     match /event-photos/{fileName} {
       allow read: if true;
-      allow write: if request.resource.size < 8 * 1024 * 1024
+      // create only: photo paths are public in each event, so allowing
+      // updates would let anyone swap the flyer on someone else's listing.
+      allow create: if request.resource.size < 8 * 1024 * 1024
         && request.resource.contentType.matches('image/(jpeg|png|gif|webp)');
     }
 

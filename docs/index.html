@@ -38,9 +38,10 @@
     --chile-soft:#F1D9CC;
     --sage:#5B6B4C;
     --sage-soft:#DCE3D1;
-    --turquoise:#2F6E76;
+    --turquoise:#2B676F;
     --turquoise-soft:#D3E5E4;
     --gold:#96742A;
+    --gold-ink:#6E5319;
     --gold-soft:#EDDFB8;
     --shadow:0 1px 0 rgba(42,35,24,0.05), 0 10px 24px -16px rgba(42,35,24,0.35);
     --scrim:rgba(20,16,10,0.55);
@@ -64,6 +65,7 @@
       --turquoise:#7FC2C2;
       --turquoise-soft:#213534;
       --gold:#D8B564;
+      --gold-ink:#D8B564;
       --gold-soft:#3B301A;
       --shadow:0 1px 0 rgba(0,0,0,0.2), 0 14px 30px -18px rgba(0,0,0,0.65);
       --scrim:rgba(0,0,0,0.65);
@@ -257,7 +259,7 @@
   .badge.chile{background:var(--chile-soft); color:var(--chile-ink);}
   .badge.sage{background:var(--sage-soft); color:var(--sage);}
   .badge.turquoise{background:var(--turquoise-soft); color:var(--turquoise);}
-  .badge.gold{background:var(--gold-soft); color:var(--gold);}
+  .badge.gold{background:var(--gold-soft); color:var(--gold-ink);}
   .meta-line{font-size:13.5px; color:var(--ink-soft); display:flex; gap:6px;}
   .meta-line b{color:var(--ink); font-weight:600;}
   .card p.desc{font-size:14px; color:var(--ink-soft); margin:0;}
@@ -265,6 +267,7 @@
     display:flex; align-items:center; justify-content:space-between; gap:10px; flex-wrap:wrap;
     font-size:12.5px; color:var(--ink-soft); border-top:1px dashed var(--line-strong); padding-top:10px;
   }
+  .card .foot .contact{flex-basis:100%; overflow-wrap:anywhere;}
   .vol-tag{font-weight:700; color:var(--chile-ink);}
 
   .action-row{display:flex; align-items:center; flex-wrap:wrap; gap:9px; font-size:12.5px;}
@@ -477,7 +480,7 @@
         <div class="chips" id="chips"></div>
       </div>
       <p class="manage-banner" id="manage-banner" role="status" hidden></p>
-      <div class="event-grid" id="event-grid" aria-live="polite" aria-busy="true">
+      <div class="event-grid" id="event-grid" aria-busy="true">
         <div class="empty-state">Loading the board…</div>
       </div>
     </div>

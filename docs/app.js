@@ -149,13 +149,16 @@ function renderChips(){
       activeFilter = btn.dataset.cat;
       renderChips();
       renderEvents();
+      // The chips were just rebuilt, so put keyboard focus back on this one.
+      const again = chipsEl.querySelector('[aria-pressed="true"]');
+      if (again) again.focus({ preventScroll: true });
     });
   });
 }
 renderChips();
 
 let allEvents = [];
-const rsvpCache = {};   // id -> { count, isIn, loaded }
+const rsvpCache = {};   // id -> { count, isIn, loaded, failed, error }
 const uiState = {};     // id -> { open, error, confirmingDelete, busy }
 // id -> signed manage-link token, only for events this visitor opened from
 // their emailed link. Kept in memory only (and stripped from the URL), so it
@@ -245,8 +248,8 @@ function cardHTML(e){
 
   const actionRow = `
     <div class="action-row">
-      <button type="button" class="rsvp-btn ${rc.isIn ? 'in' : ''}" data-action="rsvp" data-id="${e.id}" aria-pressed="${rc.isIn}">${rc.isIn ? '✓ You\u2019re in' : '🙋 I\u2019m in'}</button>
-      <span class="rsvp-count">${rc.loaded ? rc.count : '…'} going</span>
+      <button type="button" class="rsvp-btn ${rc.isIn ? 'in' : ''}" data-action="rsvp" data-id="${e.id}" aria-pressed="${rc.isIn}" aria-describedby="rsvp-count-${escapeHtml(e.id)}">${rc.isIn ? '✓ You\u2019re in' : '🙋 I\u2019m in'}</button>
+      <span class="rsvp-count" id="rsvp-count-${escapeHtml(e.id)}">${rc.error ? escapeHtml(rc.error) : rc.failed ? '' : (rc.loaded ? rc.count : '…') + ' going'}</span>
       <div class="cal-links">
         <a href="${googleUrl}" target="_blank" rel="noopener noreferrer" aria-label="Add to Google Calendar" title="Add to Google Calendar">Google</a>
         <button type="button" data-action="ics" data-id="${e.id}" aria-label="Download calendar file (.ics)" title="Download for Apple Calendar, Outlook, and others">.ics</button>
@@ -276,6 +279,7 @@ function cardHTML(e){
       <div class="foot">
         <span>Hosted by ${escapeHtml(e.hostName || 'a neighbor')}</span>
         ${vol > 0 ? `<span class="vol-tag">${vol} volunteer${vol===1?'':'s'} needed</span>` : ''}
+        ${e.hostContact ? `<span class="contact">Contact: ${escapeHtml(e.hostContact)}</span>` : ''}
       </div>
       ${actionRow}
       ${managePanel}
@@ -289,17 +293,29 @@ function snapshotInputs(grid){
   const values = {};
   grid.querySelectorAll('input[id], select[id], textarea[id]').forEach(el => { values[el.id] = el.value; });
   const active = document.activeElement;
-  return { values, focusId: active && grid.contains(active) ? active.id : null };
+  const inGrid = active && grid.contains(active);
+  const card = inGrid ? active.closest('.card') : null;
+  return {
+    values,
+    focusId: inGrid ? active.id : null,
+    // Buttons have no id of their own; find them again by what they do.
+    focusAction: inGrid && active.dataset.action ? { action: active.dataset.action, id: active.dataset.id } : null,
+    focusCardId: card ? card.id : null
+  };
 }
 function restoreInputs(grid, snap){
   Object.entries(snap.values).forEach(([id, v]) => {
     const el = document.getElementById(id);
     if (el && grid.contains(el)) el.value = v;
   });
-  if (snap.focusId){
-    const el = document.getElementById(snap.focusId);
-    if (el) el.focus({ preventScroll: true });
+  let target = snap.focusId ? document.getElementById(snap.focusId) : null;
+  if (!target && snap.focusAction){
+    target = [...grid.querySelectorAll('[data-action]:not([disabled])')].find(b =>
+      b.dataset.action === snap.focusAction.action && b.dataset.id === snap.focusAction.id);
   }
+  // The control is gone (a panel closed, or a question replaced it): stay on the card.
+  if (!target && snap.focusCardId) target = document.getElementById(snap.focusCardId);
+  if (target) target.focus({ preventScroll: true });
 }
 
 function renderEvents(){
@@ -385,7 +401,7 @@ function ensureRsvpLoaded(id){
       rsvpCache[id] = { count: snap.size, isIn: snap.docs.some(d => d.id === vid), loaded: true };
     })
     .catch(() => {
-      rsvpCache[id] = { count: 0, isIn: false, loaded: true };
+      rsvpCache[id] = { count: 0, isIn: false, loaded: true, failed: true };
     })
     .finally(() => {
       rsvpPending.delete(id);
@@ -420,12 +436,15 @@ async function handleRsvp(id){
   try{
     if (cur.isIn){
       await deleteDoc(rsvpDocRef);
-      rsvpCache[id] = { count: Math.max(0, cur.count - 1), isIn: false, loaded: true };
+      rsvpCache[id] = { count: Math.max(0, cur.count - 1), isIn: false, loaded: true, failed: cur.failed };
     } else {
       await setDoc(rsvpDocRef, { at: Date.now() });
-      rsvpCache[id] = { count: cur.count + 1, isIn: true, loaded: true };
+      rsvpCache[id] = { count: cur.count + 1, isIn: true, loaded: true, failed: cur.failed };
     }
-  } catch(e){ console.error('rsvp failed', e); }
+  } catch(e){
+    console.error('rsvp failed', e);
+    rsvpCache[id] = { ...cur, error: 'Couldn’t save that — try again.' };
+  }
   renderEvents();
 }
 
@@ -808,16 +827,25 @@ notifyForm.addEventListener('submit', async (ev) => {
 });
 
 // A mailed unsubscribe link points back here as #unsubscribe=<token>.
-function checkUnsubscribeHash(){
-  const m = /^#unsubscribe=(.+)$/.exec(location.hash);
+// Only say "unsubscribed" once the delete has actually gone through.
+async function checkUnsubscribeHash(){
+  const hash = location.hash;
+  const m = /^#unsubscribe=(.+)$/.exec(hash);
   if (!m) return;
-  const token = decodeURIComponent(m[1]);
-  document.getElementById('notify-signup').hidden = true;
-  document.getElementById('notify-unsubscribed').hidden = false;
   document.getElementById('notify').scrollIntoView({ behavior: 'smooth', block: 'start' });
-  history.replaceState(null, '', location.pathname + location.search);
-  if (firestore && token){
-    deleteDoc(doc(firestore, 'subscribers', token)).catch(e => console.error('unsubscribe failed', e));
+  notifyStatus.textContent = 'Unsubscribing…';
+  notifyStatus.className = 'form-status notify-status';
+  try{
+    await deleteDoc(doc(firestore, 'subscribers', decodeURIComponent(m[1])));
+    if (location.hash === hash) history.replaceState(null, '', location.pathname + location.search);
+    notifyStatus.textContent = '';
+    document.getElementById('notify-signup').hidden = true;
+    document.getElementById('notify-unsubscribed').hidden = false;
+  } catch(e){
+    // The link stays in the address bar so a reload tries again.
+    console.error('unsubscribe failed', e);
+    notifyStatus.textContent = 'Couldn’t unsubscribe you — reload this page to try again.';
+    notifyStatus.className = 'form-status notify-status err';
   }
 }
 checkUnsubscribeHash();
