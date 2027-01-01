@@ -96,7 +96,15 @@ async function getSubscribers() {
   // can't just be queried freely from the client, and why 2,000 is more
   // than this site will ever realistically need.
   const snap = await db.collection('subscribers').limit(2000).get();
-  return snap.docs.map((d) => ({ token: d.id, email: d.data().email }));
+  // Anyone can add a `subscribers` doc, so the same address can be in there
+  // many times -- send each address one copy, not one per signup.
+  const byEmail = new Map();
+  for (const d of snap.docs) {
+    const email = String(d.data().email || '').trim();
+    const key = email.toLowerCase();
+    if (key && !byEmail.has(key)) byEmail.set(key, { token: d.id, email });
+  }
+  return [...byEmail.values()];
 }
 
 async function sendToSubscribers(subject, buildBody) {
@@ -333,6 +341,13 @@ exports.createEvent = onCall(writeOpts, async (request) => {
     'You’ve posted several events in the last hour — please try again later.');
   await takeRateLimit(`create-email:${email}`, 10, 24 * 60 * 60 * 1000,
     'That email has posted a lot of events today — please try again tomorrow.');
+
+  // Photo paths are public, and cancelling an event deletes its photo. Without
+  // this, posting with someone else's path and cancelling would delete theirs.
+  if (photo.photoAssetId) {
+    const used = await db.collection('events').where('photoAssetId', '==', photo.photoAssetId).limit(1).get();
+    if (!used.empty) throw new HttpsError('invalid-argument', 'That photo is already on another event — upload it again.');
+  }
 
   const ref = db.collection('events').doc();
   const createdAt = Date.now();
